@@ -1,5 +1,5 @@
 name: Setup Android Build
-description: Set up Java 17 and Gradle with build caching for Android CI jobs
+description: Set up Java 17 and Gradle with dependency caching for Android CI jobs
 
 runs:
   using: composite
@@ -10,5 +10,29 @@ runs:
         distribution: temurin
         java-version: '17'
 
-    - name: Set up Gradle
+    # Caches ~/.gradle (downloaded dependencies, build-script plugins and the Gradle
+    # distribution) between runs. Every run saves it, not only runs on the default branch,
+    # so a manual run on any branch also warms the cache for the next one.
+    - name: Set up Gradle (with dependency cache)
       uses: gradle/actions/setup-gradle@v4
+      with:
+        cache-read-only: false
+        cache-cleanup: on-success
+
+    # When the cache is cold or incomplete, Maven Central / the Gradle plugin portal can answer
+    # HTTP 429 (rate limit). Resolve the dependencies up front with a few retries so the real
+    # build steps start from a warm cache. Never fails the job: the build steps report real errors.
+    - name: Warm dependency cache (with retries)
+      shell: bash
+      run: |
+        for attempt in 1 2 3 4; do
+          if bash ./gradlew --no-daemon -q :app:dependencies --configuration debugRuntimeClasspath > /dev/null 2> "$RUNNER_TEMP/warm-deps.err"; then
+            echo "Dependencies resolved (attempt $attempt)."
+            exit 0
+          fi
+          echo "::warning title=Dependency download failed::attempt $attempt of 4 (likely a rate limit); retrying"
+          tail -n 5 "$RUNNER_TEMP/warm-deps.err" || true
+          sleep $((attempt * 45))
+        done
+        echo "::warning title=Dependencies not pre-resolved::continuing; the build steps will try again"
+        exit 0
