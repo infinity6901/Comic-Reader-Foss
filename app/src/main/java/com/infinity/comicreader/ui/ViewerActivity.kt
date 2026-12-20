@@ -113,6 +113,18 @@ class ViewerActivity : AppCompatActivity() {
     private var stripAhead: PageSource? = null
     private var stripAheadFile: File? = null
     private var stripAheadJob: Job? = null
+
+    /**
+     * The chapter before this one, opened ahead and laid in above the current chapter's
+     * pages in the strip modes, so scrolling back from the first page continues into the
+     * previous chapter's last page instead of reloading the reader. [behindItems] is how
+     * many strip items it occupies above the current chapter's first page.
+     */
+    private var stripBehind: PageSource? = null
+    private var stripBehindFile: File? = null
+    private var stripBehindJob: Job? = null
+
+    /** True between spotting a chapter boundary and running the posted roll-on. */
     private var stripRollPending = false
 
     /** Sibling chapters (openable files or image-chapter folders in the same parent), natural-ordered. */
@@ -247,15 +259,38 @@ class ViewerActivity : AppCompatActivity() {
                 val firstVisible = lm.findFirstVisibleItemPosition()
                 val pos = lm.findFirstCompletelyVisibleItemPosition().takeIf { it >= 0 }
                     ?: firstVisible
-                // Roll into the appended chapter only once the finished chapter has completely
-                // scrolled off the top edge (firstVisible >= chapterPages()), preventing any
-                // positive-top viewport jump when dropping finished items.
-                if (stripAhead != null && firstVisible >= chapterPages()) {
+                // The chapter behind the reader was appended to this strip, so the
+                // pages on screen already belong to it: rolling over is bookkeeping.
+                // RecyclerView warns against trimming items from inside a scroll
+                // callback, so the roll is posted; until it runs the index is left
+                // alone rather than being read against a strip it no longer matches.
+                val behind = behindItems()
+                // Scrolling back into the chapter laid in above: the mirror image of the roll-on.
+                // Only once none of the current chapter is on screen any more, so a one-pixel
+                // nudge across the boundary cannot flip chapters back and forth.
+                if (stripBehind != null && behind > 0 && lm.findLastVisibleItemPosition() in 0 until behind) {
                     if (!stripRollPending) {
                         stripRollPending = true
                         rv.post {
                             stripRollPending = false
-                            commitStripChapter()
+                            // The reader may have scrolled on again before this ran.
+                            val l = (vertical.layoutManager as? LinearLayoutManager)?.findLastVisibleItemPosition() ?: -1
+                            if (stripBehind != null && l in 0 until behindItems()) commitStripBehind()
+                        }
+                    }
+                    return
+                }
+                // Roll into the appended chapter only once the finished chapter has completely
+                // scrolled off the top edge, preventing any positive-top viewport jump when
+                // dropping finished items.
+                if (stripAhead != null && firstVisible - behind >= chapterPages()) {
+                    if (!stripRollPending) {
+                        stripRollPending = true
+                        rv.post {
+                            stripRollPending = false
+                            val m = vertical.layoutManager as? LinearLayoutManager
+                            val p = m?.findFirstVisibleItemPosition() ?: -1
+                            if (stripAhead != null && p - behindItems() >= chapterPages()) commitStripChapter()
                         }
                     }
                     return
@@ -264,7 +299,7 @@ class ViewerActivity : AppCompatActivity() {
                 if (pos >= 0 && itemToPage(pos) != currentIndex) {
                     currentIndex = itemToPage(pos)
                         .coerceIn(0, (chapterPages() - 1).coerceAtLeast(0))
-                    seek.progress = pos.coerceAtMost(seek.max)
+                    seek.progress = pageToSeek(currentIndex)
                     onPageChanged()
                 }
                 if (mode == MODE_LONGSTRIP) updateEndCard()
@@ -273,7 +308,7 @@ class ViewerActivity : AppCompatActivity() {
 
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar, value: Int, fromUser: Boolean) {
-                if (fromUser) goTo(itemToPage(value))
+                if (fromUser) goTo(seekToPage(value))
             }
 
             override fun onStartTrackingTouch(sb: SeekBar) = Unit
@@ -528,7 +563,12 @@ class ViewerActivity : AppCompatActivity() {
         fit = prefs.fit
         twoPage = prefs.twoPage
         coverSolo = prefs.coverSolo
-        target.parentFile?.absolutePath?.let { applySeries(it) }
+        // A reading-profile tag asks for its settings regardless of what a folder remembers.
+        if (intent.getBooleanExtra(EXTRA_GLOBAL_LAYOUT, false)) {
+            seriesActive = false
+        } else {
+            target.parentFile?.absolutePath?.let { applySeries(it) }
+        }
 
         openJob = lifecycleScope.launch {
             val (src, siblings, info, initialImageIndex) = withContext(AppDispatchers.io) {
@@ -589,13 +629,19 @@ class ViewerActivity : AppCompatActivity() {
         stripAhead = null
         stripAheadFile = null
         val current = source
+        stripBehindJob?.cancel()
+        stripBehindJob = null
+        val behindSrc = stripBehind
+        stripBehind = null
+        stripBehindFile = null
         source = null
         comicInfo = null
         pager.adapter = null
         vertical.adapter = null
-        if (ahead != null || current != null) {
+        if (ahead != null || current != null || behindSrc != null) {
             lifecycleScope.launch(AppDispatchers.io) {
                 runCatching { ahead?.close() }
+                runCatching { behindSrc?.close() }
                 runCatching { current?.close() }
             }
         }
@@ -630,6 +676,7 @@ class ViewerActivity : AppCompatActivity() {
         seenPages.clear()
         attach()
         prepareStripAhead()
+        prepareStripBehind()
 
         if (keepAutoScroll) {
             keepAutoScroll = false
@@ -688,6 +735,7 @@ class ViewerActivity : AppCompatActivity() {
         if (mode != MODE_PAGED) stripAhead?.let { a.append(it) }
         val isRtlPaged = readingDir == "rtl" && mode == MODE_PAGED
         seek.layoutDirection = if (isRtlPaged) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        if (mode != MODE_PAGED) stripBehind?.let { a.prepend(it) }
         if (mode == MODE_PAGED) {
             pager.layoutDirection = if (isRtlPaged) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
             vertical.visibility = View.GONE
@@ -700,8 +748,10 @@ class ViewerActivity : AppCompatActivity() {
             vertical.adapter = a
             vertical.scrollToPosition(item)
         }
-        seek.max = pageToItem((src.pageCount - 1).coerceAtLeast(0))
-        seek.progress = item
+        // The slider stays scoped to this chapter even while the strip holds more:
+        // seeking past its end would roll on, which the slider should not do by itself.
+        seek.max = pageToSeek((src.pageCount - 1).coerceAtLeast(0))
+        seek.progress = pageToSeek(currentIndex)
         onPageChanged()
     }
 
@@ -743,19 +793,35 @@ class ViewerActivity : AppCompatActivity() {
     private fun commitStripChapter() {
         val a = adapter ?: return
         val finished = source ?: return
+        val finishedFile = file ?: return
         val next = stripAhead ?: return
         val nextFile = stripAheadFile ?: return
-        val boundary = finished.pageCount
+        val behind = behindItems()
+        // First strip item of the chapter being rolled into.
+        val boundary = behind + finished.pageCount
 
-        currentIndex = (boundary - 1).coerceAtLeast(0)
+        // The chapter just read is done: record it before moving on.
+        currentIndex = (finished.pageCount - 1).coerceAtLeast(0)
         onPageChanged()
         saveHistory()
         flushStats()
 
+        // Re-anchor on the boundary item at its current offset: it is the first page
+        // of the new chapter, and its (usually negative) top keeps the viewport exactly
+        // where it was.
         val lm = vertical.layoutManager as? LinearLayoutManager
         val first = lm?.findFirstVisibleItemPosition() ?: boundary
         val anchor = first.coerceAtLeast(boundary)
         val top = lm?.findViewByPosition(anchor)?.top ?: 0
+
+        // The chapter before the one just finished is no longer needed; the finished one
+        // stays laid in above, so scrolling back is as seamless as scrolling on.
+        stripBehindJob?.cancel()
+        stripBehindJob = null
+        val trimmed = stripBehind != null
+        if (trimmed) a.dropLeadingChapter()
+        stripBehind = finished
+        stripBehindFile = finishedFile
 
         source = next
         file = nextFile
@@ -768,15 +834,116 @@ class ViewerActivity : AppCompatActivity() {
         markedRead = false
         setChapterTitle(nextFile)
 
-        a.dropItemsBefore(boundary)
-        lm?.scrollToPositionWithOffset((anchor - boundary).coerceAtLeast(0), top)
+        // Items above the finished chapter (if any) were removed: positions moved up by that much.
+        lm?.scrollToPositionWithOffset((anchor - (if (trimmed) behind else 0)).coerceAtLeast(0), top)
 
-        seek.max = pageToItem((next.pageCount - 1).coerceAtLeast(0))
-        seek.progress = pageToItem(currentIndex)
+        seek.max = pageToSeek((next.pageCount - 1).coerceAtLeast(0))
+        seek.progress = pageToSeek(currentIndex)
         onPageChanged()
         prepareStripAhead()
     }
 
+    /**
+     * The reverse roll: the reader scrolled back into the previous chapter, which was already
+     * laid in above. Nothing is reloaded or moved; the file, source and page index just move
+     * back, the chapter that was being read becomes the one ahead, and whatever came after it
+     * is trimmed.
+     */
+    private fun commitStripBehind() {
+        val a = adapter ?: return
+        val leaving = source ?: return
+        val leavingFile = file ?: return
+        val prev = stripBehind ?: return
+        val prevFile = stripBehindFile ?: return
+        val behind = behindItems()
+        if (behind <= 0) return
+
+        // Leaving this chapter near its start: keep its progress.
+        saveHistory()
+        flushStats()
+
+        stripAheadJob?.cancel()
+        stripAheadJob = null
+        // The chapter that used to follow the current one is two chapters away now.
+        a.dropChaptersFrom(2)
+        stripBehindJob?.cancel()
+        stripBehindJob = null
+        stripBehind = null
+        stripBehindFile = null
+
+        source = prev
+        file = prevFile
+        if (prefs.autoNext) {
+            stripAhead = leaving
+            stripAheadFile = leavingFile
+        } else {
+            // Without auto-next the strip must stop at the end of a chapter.
+            a.dropChaptersFrom(1)
+            stripAhead = null
+            stripAheadFile = null
+        }
+        seenPages.clear()
+        markedRead = false
+        setChapterTitle(prevFile)
+
+        // Item positions are unchanged: the previous chapter's first page is item 0 again.
+        val lm = vertical.layoutManager as? LinearLayoutManager
+        val pos = lm?.findFirstVisibleItemPosition() ?: 0
+        currentIndex = itemToPage(pos).coerceIn(0, (prev.pageCount - 1).coerceAtLeast(0))
+        seek.max = pageToSeek((prev.pageCount - 1).coerceAtLeast(0))
+        seek.progress = pageToSeek(currentIndex)
+        onPageChanged()
+        prepareStripAhead()
+        prepareStripBehind()
+    }
+
+    /**
+     * Opens the chapter before this one and lays it in above, keeping the reader exactly
+     * where it is. Only the strip modes do this; paged reading reloads on a back-swipe.
+     */
+    private fun prepareStripBehind() {
+        stripBehindJob?.cancel()
+        stripBehindJob = null
+        if (mode == MODE_PAGED || stripBehind != null) return
+        val prev = prevChapter() ?: return
+        stripBehindJob = lifecycleScope.launch {
+            var opened: PageSource? = null
+            var adopted = false
+            try {
+                withContext(AppDispatchers.io) {
+                    opened = runCatching { PageSources.open(prev, prefs.charset) }.getOrNull()
+                }
+                val src = opened
+                if (src == null || src.pageCount <= 0) return@launch
+                ensureActive()
+                val a = adapter
+                // The reader may have moved on (mode change, another chapter) while it opened.
+                if (a == null || mode == MODE_PAGED || stripBehind != null || prevChapter() != prev) return@launch
+                val lm = vertical.layoutManager as? LinearLayoutManager
+                val first = lm?.findFirstVisibleItemPosition() ?: -1
+                val top = if (first >= 0) lm?.findViewByPosition(first)?.top ?: 0 else 0
+                if (!a.prepend(src)) return@launch
+                stripBehind = src
+                stripBehindFile = prev
+                adopted = true
+                // Items were inserted above the visible ones: put the reader back where they were.
+                if (first >= 0) {
+                    lm?.scrollToPositionWithOffset(first + src.pageCount, top)
+                } else {
+                    vertical.scrollToPosition(pageToItem(currentIndex))
+                }
+                seek.progress = pageToSeek(currentIndex)
+            } finally {
+                if (!adopted) runCatching { opened?.close() }
+            }
+        }
+    }
+
+    /**
+     * Undoes the roll-on: closes the chapter opened ahead and trims it back out of
+     * the strip, so turning "auto next chapter" off mid-chapter still ends it with
+     * the usual prompt.
+     */
     private fun dropStripAhead() {
         stripAheadJob?.cancel()
         stripAheadJob = null
@@ -785,10 +952,11 @@ class ViewerActivity : AppCompatActivity() {
         stripAheadFile = null
         val a = adapter
         if (a != null) {
-            a.dropAppended()
+            a.dropChaptersFrom(if (stripBehind != null) 2 else 1)
         } else {
             lifecycleScope.launch(AppDispatchers.io) { runCatching { ahead.close() } }
         }
+        // Restores the end card, which the pending chapter may have suppressed.
         updateEndCard()
     }
 
@@ -802,11 +970,20 @@ class ViewerActivity : AppCompatActivity() {
 
     private fun useCoverSolo() = useSpread() && coverSolo
 
-    private fun pageToItem(page: Int) =
+    /** Slider position of a page (the slider only ever spans the current chapter). */
+    private fun pageToSeek(page: Int) =
         if (useSpread()) SpreadLayout.itemForPage(page, useCoverSolo()) else page
 
-    private fun itemToPage(item: Int) =
-        if (useSpread()) SpreadLayout.firstPageForProgress(item, useCoverSolo()) else item
+    private fun seekToPage(value: Int) =
+        if (useSpread()) SpreadLayout.firstPageForProgress(value, useCoverSolo()) else value
+
+    /** Strip items occupied by the previous chapter laid in above this one (0 when none). */
+    private fun behindItems(): Int = if (mode == MODE_PAGED) 0 else stripBehind?.pageCount ?: 0
+
+    /** Position in the list of a page of the current chapter. */
+    private fun pageToItem(page: Int) = pageToSeek(page) + behindItems()
+
+    private fun itemToPage(item: Int) = seekToPage(item - behindItems())
 
     private fun brightnessGestureEnabled() = prefs.brightnessGesture && mode == MODE_PAGED
 
@@ -848,7 +1025,7 @@ class ViewerActivity : AppCompatActivity() {
         currentIndex = page
         val item = pageToItem(currentIndex)
         if (mode == MODE_PAGED) pager.setCurrentItem(item, false) else vertical.scrollToPosition(item)
-        seek.progress = item
+        seek.progress = pageToSeek(currentIndex)
         onPageChanged()
     }
 
@@ -864,7 +1041,7 @@ class ViewerActivity : AppCompatActivity() {
         }
         if (mode != MODE_PAGED && stripAhead != null) {
             commitStripChapter()
-            vertical.scrollToPosition(0)
+            vertical.scrollToPosition(pageToItem(0))
         } else {
             openChapter(next, 0)
         }
@@ -1028,6 +1205,8 @@ class ViewerActivity : AppCompatActivity() {
         val intent = Intent(this, ViewerActivity::class.java)
             .putExtra(EXTRA_PATH, target.absolutePath)
             .putExtra(EXTRA_PAGE, page)
+            // A reading-profile tag's layout applies to the whole session, not just one chapter.
+            .putExtra(EXTRA_GLOBAL_LAYOUT, intent.getBooleanExtra(EXTRA_GLOBAL_LAYOUT, false))
         startActivity(intent)
     }
 
@@ -1337,6 +1516,7 @@ class ViewerActivity : AppCompatActivity() {
         persistLayout()
         attach()
         prepareStripAhead()
+        prepareStripBehind()
     }
 
     private fun setSpacingDp(dp: Int) {
@@ -2257,6 +2437,7 @@ class ViewerActivity : AppCompatActivity() {
         const val EXTRA_PAGE = "extra_page"
         private const val STATE_PATH = "state_path"
         private const val STATE_PAGE = "state_page"
+        const val EXTRA_GLOBAL_LAYOUT = "extra_global_layout"
 
         private const val SHARE_DIR = "shared"
         private const val EXPORT_W = 2400
